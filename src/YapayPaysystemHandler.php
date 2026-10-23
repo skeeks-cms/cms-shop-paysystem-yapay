@@ -272,17 +272,111 @@ HTML
 
     public function actionPayOrder(ShopOrder $shopOrder)
     {
-        $bill = $this->getShopBill($shopOrder);
-
-        if (isset($bill->external_data['data']['paymentUrl'])) {
-            return \Yii::$app->response->redirect($bill->external_data['data']['paymentUrl']);
+        $mutex = new \yii\mutex\MysqlMutex(['db' => ShopOrder::getDb()]);
+        $lockName = 'yapay-pay-order-' . $shopOrder->id;
+        if (!$mutex->acquire($lockName, 10)) {
+            throw new \yii\base\UserException('Оплата уже открывается. Повторите попытку через несколько секунд.');
         }
-        if (isset($bill->external_data['paymentUrl'])) {
-            return \Yii::$app->response->redirect($bill->external_data['paymentUrl']);
+        try {
+            return $this->payOrderUnderLock($shopOrder);
+        } finally {
+            $mutex->release($lockName);
+        }
+    }
+
+    protected function assertOrderUnpaid(ShopOrder $shopOrder)
+    {
+        if (!$shopOrder->refresh()) {
+            throw new \yii\base\UserException('Заказ не найден.');
+        }
+        if ($shopOrder->paid_at) {
+            throw new \yii\base\UserException('Заказ уже оплачен. Повторная оплата не требуется.');
+        }
+    }
+
+    protected function savePaymentBill(ShopBill $bill)
+    {
+        if (!$bill->save()) {
+            throw new \yii\base\UserException('Не удалось сохранить попытку оплаты. Повторите позже.');
+        }
+    }
+
+    protected function savedPaymentUrl(ShopBill $bill)
+    {
+        return ArrayHelper::getValue($bill->external_data, 'data.paymentUrl')
+            ?: ArrayHelper::getValue($bill->external_data, 'paymentUrl');
+    }
+
+    protected function readRemoteOrder(ShopBill $bill)
+    {
+        $id = $bill->external_id ?: self::getUniqueOrderId($bill);
+        $response = $this->sendRequest('orders/' . rawurlencode($id), [], false);
+        if ((int)$response->statusCode === 404
+            && ArrayHelper::getValue($response->data, 'reasonCode') === 'ORDER_NOT_FOUND'
+            && !$this->savedPaymentUrl($bill)) {
+            return null;
+        }
+        $order = ArrayHelper::getValue($response->data, 'data.order');
+        if (!$response->isOk || ArrayHelper::getValue($response->data, 'status') !== 'success'
+            || !is_array($order) || ($order['orderId'] ?? null) !== $id) {
+            throw new \yii\base\UserException('Не удалось проверить состояние оплаты в Яндекс Пэй. Повторите позже.');
+        }
+        return $order;
+    }
+
+    protected function pendingPaymentUrl(ShopBill $bill, array $order)
+    {
+        // Only a confirmed terminal failure permits a new payment attempt.
+        // PENDING also covers Split's cooling period, regardless of local TTL.
+        if (($order['paymentStatus'] ?? null) !== 'PENDING') {
+            throw new \yii\base\UserException('Платёж уже обработан или обрабатывается. Новая оплата не создана.');
+        }
+        $url = $order['paymentUrl'] ?? $this->savedPaymentUrl($bill);
+        if (!$url) {
+            throw new \yii\base\UserException('Яндекс Пэй пока не вернул ссылку на оплату. Повторите позже.');
+        }
+        return $url;
+    }
+
+    protected function payOrderUnderLock(ShopOrder $shopOrder)
+    {
+        $this->assertOrderUnpaid($shopOrder);
+        $bill = $this->getShopBill($shopOrder);
+        if ($bill->paid_at) {
+            throw new \yii\base\UserException('Этот счёт уже оплачен.');
+        }
+        $remote = $this->readRemoteOrder($bill);
+        if ($remote !== null) {
+            if (!in_array($remote['paymentStatus'] ?? null, ['FAILED', 'VOIDED'], true)) {
+                return \Yii::$app->response->redirect($this->pendingPaymentUrl($bill, $remote));
+            }
+            $this->assertOrderUnpaid($shopOrder);
+            $transaction = ShopOrder::getDb()->beginTransaction();
+            try {
+                $bill->closed_at = time();
+                $bill->reason_closed = 'Попытка Яндекс Сплит завершена: ' . $remote['paymentStatus'];
+                $history = (array)$bill->external_data;
+                $history['last_order_status'] = $remote;
+                $bill->external_data = $history;
+                $this->savePaymentBill($bill);
+                $bill = $this->createShopBill($shopOrder);
+                $transaction->commit();
+            } catch (\Throwable $e) {
+                $transaction->rollBack();
+                throw $e;
+            }
+        }
+
+        // Keep the attempt identity durable before HTTP. If the response is lost,
+        // the next request reads this same remote order instead of creating another.
+        $this->assertOrderUnpaid($shopOrder);
+        if (!$bill->external_id) {
+            $bill->external_id = self::getUniqueOrderId($bill);
+            $this->savePaymentBill($bill);
         }
 
         $data = [
-            'orderId'                 => self::getUniqueOrderId($bill),
+            'orderId'                 => $bill->external_id,
             'currencyCode'            => 'RUB',
             'cart'                    => self::getCartForOrder($shopOrder, $bill),
             'availablePaymentMethods' => $this->normalizePaymentMethods(),
@@ -308,20 +402,19 @@ HTML
 
         $response = $this->sendRequest('orders', $data);
 
+        if (ArrayHelper::getValue($response->data, 'reasonCode') === 'ORDER_ALREADY_EXISTS') {
+            $existing = $this->readRemoteOrder($bill);
+            if ($existing !== null) {
+                return \Yii::$app->response->redirect($this->pendingPaymentUrl($bill, $existing));
+            }
+        }
         if (!$response->isOk || ArrayHelper::getValue($response->data, 'status') !== 'success') {
-            \Yii::error('YandexSplit error create order: ' . $response->content, static::class);
-            print_r($response->content);
-            die;
+            throw new \yii\base\UserException('Яндекс Пэй не смог создать ссылку на оплату. Повторите позже.');
         }
 
         $bill->external_data = $response->data;
-        $bill->external_id = self::getUniqueOrderId($bill);
+        $this->savePaymentBill($bill);
 
-        if (!$bill->save()) {
-            print_r($bill->errors);
-            die;
-        }
-
-        return \Yii::$app->response->redirect(ArrayHelper::getValue($response->data, 'data.paymentUrl'));
+        return \Yii::$app->response->redirect($this->pendingPaymentUrl($bill, ['paymentStatus' => 'PENDING']));
     }
 }
